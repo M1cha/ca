@@ -139,6 +139,14 @@ struct Config {
     keys: Vec<Key>,
 }
 
+fn parse_duration(s: &str) -> anyhow::Result<time::SignedDuration> {
+    let duration = s
+        .parse::<humantime::Duration>()
+        .context("Failed to parse duration string")?;
+    let duration: std::time::Duration = duration.into();
+    duration.try_into().context("Failed t convert duration")
+}
+
 #[derive(clap::Parser)]
 #[command(version)]
 struct Cli {
@@ -149,6 +157,10 @@ struct Cli {
     /// Update expired keys.
     #[arg(short, long)]
     update: bool,
+
+    /// When the expiration time is lower than this, update.
+    #[arg(long, value_parser = parse_duration, default_value = "1h")]
+    expiration_duration: time::SignedDuration,
 
     /// Tags which will not be processed.
     #[arg(long)]
@@ -351,12 +363,12 @@ impl Client {
         }
     }
 
-    fn cert_needs_refresh(&self, key: &Key) -> anyhow::Result<bool> {
+    fn cert_time_to_expiration(&self, key: &Key) -> anyhow::Result<Option<time::SignedDuration>> {
         let certs = match self.read(key.cert_location()?) {
             Ok(d) => d,
             Err(e) => {
                 tracing::debug!("Failed to read current certificate: {e:#?}");
-                return Ok(true);
+                return Ok(None);
             }
         };
 
@@ -366,17 +378,8 @@ impl Client {
                 Ok(d) => d,
                 Err(_) => continue,
             };
-            let time = x509.tbs_certificate.validity.time_to_expiration();
-            if let Some(time) = &time {
-                tracing::info!("Will expire in {time}");
-            } else {
-                tracing::warn!("Expired");
-            }
-            return Ok(match time {
-                Some(d) if d <= time::Duration::HOUR => true,
-                None => true,
-                _ => false,
-            });
+
+            return Ok(x509.tbs_certificate.validity.time_to_expiration());
         }
 
         anyhow::bail!("No certificate found");
@@ -391,7 +394,15 @@ fn process_key(cli: &Cli, config: &Config, key: &Key) -> anyhow::Result<()> {
     let key_type_str = key.r#type.name();
     let id = &key.id;
 
-    let needs_refresh = client.cert_needs_refresh(key)?;
+    let time_until_expiration = client.cert_time_to_expiration(key)?;
+    let needs_refresh = if let Some(time) = time_until_expiration {
+        tracing::info!("Will expire in {time}");
+        time <= cli.expiration_duration
+    } else {
+        tracing::warn!("Expired");
+        true
+    };
+
     if !cli.force && !needs_refresh {
         tracing::debug!("No refresh needed");
         return Ok(());
